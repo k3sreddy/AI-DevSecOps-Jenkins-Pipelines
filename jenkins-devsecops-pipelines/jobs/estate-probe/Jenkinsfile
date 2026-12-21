@@ -1,0 +1,104 @@
+pipeline {
+    agent any
+
+    options {
+        timestamps()
+        timeout(time: 15, unit: 'MINUTES')
+    }
+
+    environment {
+        HARBOR_URL   = 'https://harbor.example.com'
+        DD_URL       = 'https://defectdojo.example.com'
+        GRAFANA_URL  = 'https://grafana.example.com'
+    }
+
+    stages {
+        stage('Kubernetes connectivity') {
+            steps {
+                echo 'Read-only cluster probe via onprem-kubeconfig'
+                withCredentials([file(credentialsId: 'onprem-kubeconfig', variable: 'KUBECONFIG')]) {
+                    sh '''
+                        set -e
+                        kubectl get nodes -o wide
+                        echo "----"
+                        kubectl get namespaces --no-headers | head -20
+                        echo "----"
+                        kubectl cluster-info | head -5
+                    '''
+                }
+            }
+        }
+
+        stage('Harbor') {
+            steps {
+                echo 'Harbor API health probe (read-only)'
+                withCredentials([usernamePassword(credentialsId: 'harbor-creds', usernameVariable: 'HUSER', passwordVariable: 'HPASS')]) {
+                    sh '''
+                        set -e
+                        CODE=$(curl -sk -o /tmp/harbor-health.json -w '%{http_code}' \
+                          -u "$HUSER:$HPASS" "$HARBOR_URL/api/v2.0/systeminfo")
+                        echo "HTTP $CODE"
+                        cat /tmp/harbor-health.json
+                        [ "$CODE" = "200" ]
+                    '''
+                }
+            }
+        }
+
+        stage('DefectDojo') {
+            steps {
+                echo 'DefectDojo API auth + read-only users probe'
+                withCredentials([usernamePassword(credentialsId: 'defectdojo-creds', usernameVariable: 'DDUSER', passwordVariable: 'DDPASS')]) {
+                    sh '''
+                        set -e
+                        # Exchange credentials for a token; token is never echoed
+                        TOKEN=$(curl -sk -X POST \
+                          -H 'Content-Type: application/json' \
+                          -d "{\\"username\\":\\"$DDUSER\\",\\"password\\":\\"$DDPASS\\"}" \
+                          "$DD_URL/api/v2/api-token-auth/" \
+                          | python3 -c 'import json,sys; print(json.load(sys.stdin).get("token",""))')
+                        if [ -z "$TOKEN" ]; then
+                            echo "DefectDojo token exchange failed"
+                            exit 1
+                        fi
+                        CODE=$(curl -sk -o /tmp/dd-users.json -w '%{http_code}' \
+                          -H "Authorization: Token $TOKEN" "$DD_URL/api/v2/users/")
+                        echo "HTTP $CODE"
+                        python3 -c 'import json;d=json.load(open("/tmp/dd-users.json"));print("users:",d.get("count"))'
+                        [ "$CODE" = "200" ]
+                    '''
+                }
+            }
+        }
+
+        stage('Grafana') {
+            steps {
+                echo 'Grafana health + org probe (read-only)'
+                withCredentials([usernamePassword(credentialsId: 'grafana-creds', usernameVariable: 'GUSER', passwordVariable: 'GPASS')]) {
+                    sh '''
+                        set -e
+                        CODE=$(curl -sk -o /tmp/grafana-health.json -w '%{http_code}' \
+                          "$GRAFANA_URL/api/health")
+                        echo "health HTTP $CODE"
+                        cat /tmp/grafana-health.json
+                        [ "$CODE" = "200" ]
+                        CODE=$(curl -sk -o /tmp/grafana-org.json -w '%{http_code}' \
+                          -u "$GUSER:$GPASS" "$GRAFANA_URL/api/org")
+                        echo "org HTTP $CODE"
+                        python3 -c 'import json;d=json.load(open("/tmp/grafana-org.json"));print("org:",d.get("name"))'
+                        [ "$CODE" = "200" ]
+                    '''
+                }
+            }
+        }
+    }
+
+    post {
+        success {
+            echo 'All estate probes passed.'
+        }
+        failure {
+            echo 'Estate probe failed - check the stage output above.'
+        }
+    }
+}

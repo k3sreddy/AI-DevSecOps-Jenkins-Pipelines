@@ -1,0 +1,162 @@
+// posture-monitor - continuous, READ-ONLY security posture monitoring (cron).
+// Agent 4 (SRE & runtime security) role: Harbor vulnerability posture + live
+// restricted-security drift for the ai-devsecops-test namespace. Deterministic -
+// no LLM involved; escalation reporting mirrors test-deploy (impact-framed).
+// Scope rule: only this project's Harbor repo and the ai-devsecops-test namespace.
+pipeline {
+    agent any
+
+    options {
+        timestamps()
+        timeout(time: 10, unit: 'MINUTES')
+        disableConcurrentBuilds()
+        buildDiscarder(logRotator(numToKeepStr: '10'))
+    }
+
+    environment {
+        HARBOR   = 'harbor.example.com'
+        IMG_REPO = 'harbor.example.com/dev/ai-devsecops-testapp'
+        NS       = 'ai-devsecops-test'
+        APP      = 'ai-devsecops-test'
+    }
+
+    triggers {
+        cron('H */6 * * *')   // every 6h (Jenkins hash-offset to avoid thundering herd)
+    }
+
+    stages {
+        stage('Harbor vulnerability posture') {
+            steps {
+                withCredentials([usernamePassword(credentialsId: 'harbor-creds', usernameVariable: 'HUSER', passwordVariable: 'HPASS')]) {
+                    sh '''
+                        set -e
+                        mkdir -p reports
+                        : > posture-report.md
+                        rm -f escalations.txt
+                        RC=$(curl -sk -o reports/artifacts.json -w '%{http_code}' -u "$HUSER:$HPASS" \\
+                          "https://$HARBOR/api/v2.0/projects/dev/repositories/ai-devsecops-testapp/artifacts?with_scan_overview=true&page_size=10&sort=-push_time")
+                        if [ "$RC" != "200" ]; then
+                            echo "POSTURE: Harbor API unreachable (HTTP $RC) - fail-closed"
+                            echo "IMPACT: vulnerability posture UNKNOWN - recent images may carry unnoticed critical findings | STAGE: Posture Monitor | TYPE: harbor_unreachable | REQUIRED ACTION: check Harbor reachability from the Jenkins node" | tee -a escalations.txt
+                            exit 1
+                        fi
+                        python3 - <<'PYEOF' | tee -a posture-report.md
+import json, datetime
+now = datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+data = json.load(open('reports/artifacts.json'))
+found = None
+for a in data:
+    rep = (a.get('scan_overview') or {}).get('application/vnd.security.vulnerability.report; version=1.1')
+    if isinstance(rep, dict) and rep.get('summary'):
+        tags = a.get('tags') or []
+        found = (tags[0].get('name') if tags else '?', rep['summary'].get('severity') or {})
+        break
+print('## Harbor vulnerability posture - %s' % now)
+if not found:
+    print('- no scanned artifact found (scan may still be running) - treat as UNKNOWN, not clean')
+else:
+    tag, sev = found
+    total = sum(v for v in sev.values() if isinstance(v, int))
+    print('- newest scanned tag: %s' % tag)
+    print('- severity counts: %s (total %d)' % (json.dumps(sev, sort_keys=True), total))
+    # longitudinal history (Type 2 evidence): one row per run, trend over time
+    new = not __import__('os').path.exists('posture-history.csv')
+    with open('posture-history.csv', 'a') as f:
+        if new:
+            f.write('time,tag,critical,high,medium,low,total' + chr(10))
+        f.write(','.join([now, tag, str(sev.get('Critical', 0)), str(sev.get('High', 0)),
+                          str(sev.get('Medium', 0)), str(sev.get('Low', 0)), str(total)]) + chr(10))
+    rows = open('posture-history.csv').read().strip().split(chr(10))[1:]
+    if len(rows) >= 2:
+        first, last = rows[0].split(','), rows[-1].split(',')
+        print('- trend (%d observations): total findings %s -> %s' % (len(rows), first[6], last[6]))
+PYEOF
+                    '''
+                }
+            }
+        }
+
+        stage('Live cluster security posture (drift)') {
+            steps {
+                withCredentials([file(credentialsId: 'onprem-kubeconfig', variable: 'KUBECONFIG')]) {
+                    sh '''
+                        set -e
+                        kubectl -n "$NS" get deploy "$APP" -o json > reports/live-deploy.json
+                        kubectl -n "$NS" get pods -l app="$APP" -o json > reports/live-pods.json
+                        echo "" >> posture-report.md
+                        echo "## Live restricted-security posture ($NS/$APP)" >> posture-report.md
+                        VIOL=0
+                        python3 - <<'PYEOF' >> posture-report.md
+import json, sys
+viol = []
+d = json.load(open('reports/live-deploy.json'))
+t = d['spec']['template']['spec']
+psc = t.get('securityContext') or {}
+if (psc.get('seccompProfile') or {}).get('type') != 'RuntimeDefault':
+    viol.append('pod seccompProfile.type != RuntimeDefault')
+if psc.get('runAsNonRoot') is not True and not all((c.get('securityContext') or {}).get('runAsNonRoot') is True for c in t.get('containers', [])):
+    viol.append('runAsNonRoot not enforced')
+for c in t.get('containers', []):
+    sc = c.get('securityContext') or {}
+    if sc.get('allowPrivilegeEscalation') is not False:
+        viol.append('container %s: allowPrivilegeEscalation != false' % c.get('name'))
+    if 'ALL' not in ((sc.get('capabilities') or {}).get('drop') or []):
+        viol.append('container %s: capabilities.drop missing ALL' % c.get('name'))
+    lim = (c.get('resources') or {}).get('limits') or {}
+    if not lim.get('cpu') or not lim.get('memory'):
+        viol.append('container %s: resource limits missing' % c.get('name'))
+    img = c.get('image', '')
+    if img.endswith(':latest') or ':' not in img.rsplit('/', 1)[-1]:
+        viol.append('container %s: image tag not pinned (%s)' % (c.get('name'), img))
+pods = json.load(open('reports/live-pods.json')).get('items', [])
+bad = [p['metadata']['name'] for p in pods if p.get('status', {}).get('phase') != 'Running']
+if bad:
+    viol.append('pods not Running: %s' % ', '.join(bad))
+if viol:
+    print('- DRIFT/VIOLATIONS (%d):' % len(viol))
+    for v in viol:
+        print('  - VIOLATION: %s' % v)
+else:
+    print('- OK: live deployment satisfies the restricted-security baseline (no drift)')
+open('reports/violations.txt', 'w').write(chr(10).join(viol))
+sys.exit(0)
+PYEOF
+                        if [ -s reports/violations.txt ]; then
+                            echo "POSTURE: DRIFT DETECTED - live deployment violates the restricted-security baseline"
+                            echo "IMPACT: a running workload no longer meets the cluster security policy - the gate passed at deploy time but runtime state has drifted | STAGE: Posture Monitor | TYPE: security_drift | REQUIRED ACTION: reconcile the live deployment to the chart ($(paste -sd'; ' reports/violations.txt)) and check what changed it" | tee -a escalations.txt
+                            exit 1
+                        fi
+                        echo "POSTURE: OK - no drift"
+                    '''
+                }
+            }
+        }
+    }
+
+    post {
+        always {
+            script {
+                def escTxt = 'escalations.txt'
+                def hasEsc = fileExists('escalations.txt')
+                if (hasEsc) {
+                    def lines = readFile(escTxt).trim().split('\n')
+                    echo '============================================================='
+                    echo "HUMAN ACTION REQUIRED - posture finding(s):"
+                    lines.each { echo "  >> ${it}" }
+                    echo '============================================================='
+                    currentBuild.description = "POSTURE: ${lines.size()} finding(s) - ${lines[0].take(140)}"
+                } else {
+                    echo 'Posture monitor: no human action required'
+                }
+                archiveArtifacts artifacts: 'posture-report.md,posture-history.csv,reports/*.json,reports/violations.txt',
+                        allowEmptyArchive: true, fingerprint: true
+            }
+        }
+        success {
+            echo 'POSTURE MONITOR: OK - Harbor posture recorded, live deployment matches the restricted-security baseline'
+        }
+        failure {
+            echo 'POSTURE MONITOR: FINDING - see the banner above (impact-framed) and archived posture-report.md'
+        }
+    }
+}
