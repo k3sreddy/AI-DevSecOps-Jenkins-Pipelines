@@ -1,0 +1,62 @@
+# Helm values for OpenStack Magnum deployment
+# Copy to chart/values.yaml before deploying to OpenStack Magnum
+
+image:
+  repository: harbor.example.com/ai-devsecops/ai-devsecops-testapp  # TO-VERIFY: replace with your Harbor endpoint
+  tag: latest
+  pullPolicy: IfNotPresent
+
+replicas: 2
+
+service:
+  type: LoadBalancer
+  annotations:
+    service.beta.kubernetes.io/openstack-internal-load-balancer: "true"
+    service.beta.kubernetes.io/openstack-load-balancer-method: ROUND_ROBIN
+
+autoscaling:
+  enabled: false   # Magnum may not have HPA by default; enable if metrics-server is installed
+  minReplicas: 2
+  maxReplicas: 10
+  targetCPUUtilizationPercentage: 70
+
+resources:
+  limits:
+    cpu: 200m
+    memory: 128Mi
+  requests:
+    cpu: 50m
+    memory: 64Mi
+
+securityContext:
+  runAsNonRoot: true
+  seccompProfile:
+    type: RuntimeDefault
+
+containerSecurityContext:
+  allowPrivilegeEscalation: false
+  runAsUser: 1000
+  capabilities:
+    drop:
+      - ALL
+
+probe:
+  httpGet:
+    path: /
+    port: 8080
+  initialDelaySeconds: 2
+  periodSeconds: 5
+
+livenessProbe:
+  httpGet:
+    path: /
+    port: 8080
+  initialDelaySeconds: 10
+  periodSeconds: 15
+
+rollingUpdate:
+  maxUnavailable: 0
+  maxSurge: 1
+
+imagePullSecrets:
+  - name: harbor-regcred

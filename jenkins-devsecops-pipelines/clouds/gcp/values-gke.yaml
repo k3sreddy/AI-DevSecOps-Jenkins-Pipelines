@@ -1,0 +1,61 @@
+# Helm values for Google GKE deployment
+# Copy to chart/values.yaml before deploying to GCP GKE
+
+image:
+  repository: us-central1-docker.pkg.dev/my-gcp-project/ai-devsecops/ai-devsecops-testapp  # TO-VERIFY: replace with your GCP project ID
+  tag: latest
+  pullPolicy: IfNotPresent
+
+replicas: 2
+
+service:
+  type: LoadBalancer
+  annotations:
+    cloud.google.com/load-balancer-type: "Internal"  # or "External" for public-facing
+
+autoscaling:
+  enabled: true
+  minReplicas: 2
+  maxReplicas: 10
+  targetCPUUtilizationPercentage: 70
+
+resources:
+  limits:
+    cpu: 200m
+    memory: 128Mi
+  requests:
+    cpu: 50m
+    memory: 64Mi
+
+securityContext:
+  runAsNonRoot: true
+  seccompProfile:
+    type: RuntimeDefault
+
+containerSecurityContext:
+  allowPrivilegeEscalation: false
+  runAsUser: 1000
+  capabilities:
+    drop:
+      - ALL
+
+probe:
+  httpGet:
+    path: /
+    port: 8080
+  initialDelaySeconds: 2
+  periodSeconds: 5
+
+livenessProbe:
+  httpGet:
+    path: /
+    port: 8080
+  initialDelaySeconds: 10
+  periodSeconds: 15
+
+rollingUpdate:
+  maxUnavailable: 0
+  maxSurge: 1
+
+imagePullSecrets:
+  - name: ar-regcred
