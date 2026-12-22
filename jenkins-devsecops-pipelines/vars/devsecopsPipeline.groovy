@@ -15,14 +15,19 @@ import groovy.transform.Field
 
 def call(Map cfg) {
     // cfg: service (required), port, dockerfile, helmChart, helmValuesDev, helmValuesProd,
-    //      kubeCredential (default onprem-new-prod-kubeconfig), severityGate (default HIGH)
+    //      kubeCredential (default onprem-new-prod-kubeconfig), severityGate (default HIGH),
+    //      language (default python), testCommand (default python -m pytest), runBandit, runPipAudit
     if (!cfg.service) error 'devsecopsPipeline: cfg.service is required'
 
     String service   = cfg.service
+    String language  = cfg.language ?: 'python'
     String dockerfile = cfg.dockerfile ?: 'Dockerfile'
+    String testCmd   = cfg.testCommand ?: 'python -m pytest -q --tb=short --junitxml=reports/junit.xml'
     String severity  = cfg.severityGate ?: 'HIGH'
     String kubeCred  = cfg.kubeCredential ?: 'onprem-new-prod-kubeconfig'
     String devCred   = cfg.kubeCredentialDev ?: kubeCred   // TO-VERIFY: dev kubeconfig cred ID
+    Boolean runBandit = cfg.runBandit != false
+    Boolean runPipAudit = cfg.runPipAudit != false
     String imageTag  = "${env.BUILD_NUMBER}-${env.GIT_COMMIT?.take(8) ?: 'na'}"
 
     pipeline {
@@ -91,10 +96,33 @@ def call(Map cfg) {
                 }
             }
 
-            stage('Unit tests') {
+            stage('Unit tests — Python (pytest)') {
                 steps {
-                    sh 'make test || ./gradlew test || npm test || true'  // TO-VERIFY: per-service cmd
+                    sh testCmd
                     junit allowEmptyResults: true, testResults: '**/reports/junit*.xml'
+                }
+            }
+
+            stage('SAST — Bandit (Python)') {
+                when { expression { return runBandit } }
+                steps {
+                    sh '''
+                        set +e
+                        bandit -r . -f json -o reports/bandit-report.json || true
+                        bandit -r . -f txt -o reports/bandit-report.txt || true
+                        if [ -f reports/bandit-report.txt ]; then cat reports/bandit-report.txt; fi
+                    '''
+                }
+            }
+
+            stage('SCA — pip-audit (Python)') {
+                when { expression { return runPipAudit } }
+                steps {
+                    sh '''
+                        set +e
+                        pip-audit -r requirements.txt --format json -o reports/pip-audit-report.json || true
+                        pip-audit -r requirements.txt || true
+                    '''
                 }
             }
 
